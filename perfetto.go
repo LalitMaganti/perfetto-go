@@ -168,14 +168,18 @@ func NewEvent(track Track, Type pp.TrackEvent_Type, ts uint64, name string, flow
 	return e
 }
 
-func (e Event) Emit(int Interning) *pp.TracePacket_TrackEvent {
+func (e Event) Emit(int Interning, omitTrackUuid bool) *pp.TracePacket_TrackEvent {
 	te := &pp.TracePacket_TrackEvent{
 		&pp.TrackEvent{
-			TrackUuid:        &e.TrackUuid,
 			Type:             &e.Type,
 			FlowIds:          e.Flows,
 			DebugAnnotations: e.Ann.Emit(int.AnnValues),
 		},
+	}
+
+	// Only include track_uuid if not using defaults
+	if !omitTrackUuid {
+		te.TrackEvent.TrackUuid = &e.TrackUuid
 	}
 
 	if debug.DisableInterning {
@@ -200,9 +204,11 @@ type Trace struct {
 	Threads  map[int32]Thread   // Thread tracks added to the trace
 	Counters map[string]Counter // Counter tracks added to the trace
 
-	pt            pp.Trace
-	interning     Interning
-	lastTimestamp uint64 // Last timestamp for delta encoding
+	pt                pp.Trace
+	interning         Interning
+	trackSequences    map[uint64]uint32 // Map from track UUID to sequence ID
+	sequenceTimestamp map[uint32]uint64 // Last timestamp per sequence for delta encoding
+	nextSequenceId    uint32            // Next available sequence ID
 }
 
 type Interning struct {
@@ -214,8 +220,11 @@ type Interning struct {
 
 func NewTrace() Trace {
 	t := Trace{
-		Threads:  make(map[int32]Thread),
-		Counters: make(map[string]Counter),
+		Threads:           make(map[int32]Thread),
+		Counters:          make(map[string]Counter),
+		trackSequences:    make(map[uint64]uint32),
+		sequenceTimestamp: make(map[uint32]uint64),
+		nextSequenceId:    TPSID,
 		interning: Interning{
 			EventNames: make(map[string]uint64),
 			NextNameId: 1,
@@ -223,30 +232,6 @@ func NewTrace() Trace {
 			NextAnnId:  1,
 		},
 	}
-
-	// Add ClockSnapshot with incremental clock synced against BOOTTIME
-	customClockId := uint32(CustomClockId)
-	boottimeClockId := uint32(pp.BuiltinClock_BUILTIN_CLOCK_BOOTTIME)
-	isIncremental := true
-	timestamp := uint64(0)
-	t.pt.Packet = append(t.pt.Packet, &pp.TracePacket{
-		Data: &pp.TracePacket_ClockSnapshot{
-			&pp.ClockSnapshot{
-				Clocks: []*pp.ClockSnapshot_Clock{
-					{
-						ClockId:   &boottimeClockId,
-						Timestamp: &timestamp,
-					},
-					{
-						ClockId:       &customClockId,
-						Timestamp:     &timestamp,
-						IsIncremental: &isIncremental,
-					},
-				},
-			},
-		},
-		OptionalTrustedPacketSequenceId: &pp.TracePacket_TrustedPacketSequenceId{TPSID},
-	})
 
 	return t
 }
@@ -289,6 +274,62 @@ func (t *Trace) AddCounter(name, unit string) Counter {
 	return ct
 }
 
+// getOrCreateSequenceId returns the sequence ID for a track, creating one if needed
+func (t *Trace) getOrCreateSequenceId(trackUuid uint64) uint32 {
+	if seqId, ok := t.trackSequences[trackUuid]; ok {
+		return seqId
+	}
+
+	// Create new sequence ID for this track
+	seqId := t.nextSequenceId
+	t.nextSequenceId++
+	t.trackSequences[trackUuid] = seqId
+	t.sequenceTimestamp[seqId] = 0
+
+	// Emit ClockSnapshot with incremental clock synced against BOOTTIME for this sequence
+	customClockId := uint32(CustomClockId)
+	boottimeClockId := uint32(pp.BuiltinClock_BUILTIN_CLOCK_BOOTTIME)
+	isIncremental := true
+	timestamp := uint64(0)
+	clockSnapshotPacket := &pp.TracePacket{
+		OptionalTrustedPacketSequenceId: &pp.TracePacket_TrustedPacketSequenceId{seqId},
+		Data: &pp.TracePacket_ClockSnapshot{
+			&pp.ClockSnapshot{
+				Clocks: []*pp.ClockSnapshot_Clock{
+					{
+						ClockId:   &boottimeClockId,
+						Timestamp: &timestamp,
+					},
+					{
+						ClockId:       &customClockId,
+						Timestamp:     &timestamp,
+						IsIncremental: &isIncremental,
+					},
+				},
+			},
+		},
+	}
+	t.pt.Packet = append(t.pt.Packet, clockSnapshotPacket)
+
+	// Emit TracePacketDefaults with track_uuid for this sequence
+	defaultsPacket := &pp.TracePacket{
+		OptionalTrustedPacketSequenceId: &pp.TracePacket_TrustedPacketSequenceId{seqId},
+		TracePacketDefaults: &pp.TracePacketDefaults{
+			TimestampClockId: &customClockId,
+			TrackEventDefaults: &pp.TrackEventDefaults{
+				TrackUuid: &trackUuid,
+			},
+		},
+		PreviousPacketDropped: proto.Bool(true),
+		SequenceFlags: proto.Uint32(uint32(
+			pp.TracePacket_SEQ_INCREMENTAL_STATE_CLEARED |
+				pp.TracePacket_SEQ_NEEDS_INCREMENTAL_STATE)),
+	}
+	t.pt.Packet = append(t.pt.Packet, defaultsPacket)
+
+	return seqId
+}
+
 // AddEvent adds the given event to the trace.
 func (t *Trace) AddEvent(e Event) {
 
@@ -326,16 +367,18 @@ func (t *Trace) AddEvent(e Event) {
 		}
 	}
 
-	// Calculate delta timestamp
-	deltaTimestamp := e.Timestamp - t.lastTimestamp
-	t.lastTimestamp = e.Timestamp
+	// Get or create sequence ID for this track
+	seqId := t.getOrCreateSequenceId(e.TrackUuid)
 
-	clockId := uint32(CustomClockId)
+	// Calculate delta timestamp for this sequence
+	lastTs := t.sequenceTimestamp[seqId]
+	deltaTimestamp := e.Timestamp - lastTs
+	t.sequenceTimestamp[seqId] = e.Timestamp
+
 	tp := &pp.TracePacket{
 		Timestamp:                       &deltaTimestamp,
-		TimestampClockId:                &clockId,
-		Data:                            e.Emit(t.interning),
-		OptionalTrustedPacketSequenceId: &pp.TracePacket_TrustedPacketSequenceId{TPSID},
+		Data:                            e.Emit(t.interning, true), // omit track_uuid, using defaults
+		OptionalTrustedPacketSequenceId: &pp.TracePacket_TrustedPacketSequenceId{seqId},
 	}
 
 	// In addition to this Event's data, emit the interning data
@@ -392,7 +435,9 @@ func (t *Trace) NewValue(track Counter, ts uint64, val int64) {
 
 func (t *Trace) Reset() {
 	t.pt = pp.Trace{}
-	t.lastTimestamp = 0
+	t.trackSequences = make(map[uint64]uint32)
+	t.sequenceTimestamp = make(map[uint32]uint64)
+	t.nextSequenceId = TPSID
 }
 
 // Marshal calls proto.Marshal on the protobuf trace
