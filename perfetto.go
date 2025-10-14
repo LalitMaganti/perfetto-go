@@ -11,6 +11,9 @@ import (
 // Common Trusted Packet Sequence ID (use small value for efficient varint encoding)
 const TPSID = 1
 
+// Custom clock ID for incremental timestamps
+const CustomClockId = 64
+
 // A Track is anything with a Name and a Uuid
 type Track interface {
 	GetName() string
@@ -197,8 +200,9 @@ type Trace struct {
 	Threads  map[int32]Thread   // Thread tracks added to the trace
 	Counters map[string]Counter // Counter tracks added to the trace
 
-	pt        pp.Trace
-	interning Interning
+	pt            pp.Trace
+	interning     Interning
+	lastTimestamp uint64 // Last timestamp for delta encoding
 }
 
 type Interning struct {
@@ -209,7 +213,7 @@ type Interning struct {
 }
 
 func NewTrace() Trace {
-	return Trace{
+	t := Trace{
 		Threads:  make(map[int32]Thread),
 		Counters: make(map[string]Counter),
 		interning: Interning{
@@ -219,6 +223,32 @@ func NewTrace() Trace {
 			NextAnnId:  1,
 		},
 	}
+
+	// Add ClockSnapshot with incremental clock synced against BOOTTIME
+	customClockId := uint32(CustomClockId)
+	boottimeClockId := uint32(pp.BuiltinClock_BUILTIN_CLOCK_BOOTTIME)
+	isIncremental := true
+	timestamp := uint64(0)
+	t.pt.Packet = append(t.pt.Packet, &pp.TracePacket{
+		Data: &pp.TracePacket_ClockSnapshot{
+			&pp.ClockSnapshot{
+				Clocks: []*pp.ClockSnapshot_Clock{
+					{
+						ClockId:   &boottimeClockId,
+						Timestamp: &timestamp,
+					},
+					{
+						ClockId:       &customClockId,
+						Timestamp:     &timestamp,
+						IsIncremental: &isIncremental,
+					},
+				},
+			},
+		},
+		OptionalTrustedPacketSequenceId: &pp.TracePacket_TrustedPacketSequenceId{TPSID},
+	})
+
+	return t
 }
 
 // AddTrack adds a BasicTrack with the given name to the trace. It
@@ -296,8 +326,14 @@ func (t *Trace) AddEvent(e Event) {
 		}
 	}
 
+	// Calculate delta timestamp
+	deltaTimestamp := e.Timestamp - t.lastTimestamp
+	t.lastTimestamp = e.Timestamp
+
+	clockId := uint32(CustomClockId)
 	tp := &pp.TracePacket{
-		Timestamp:                       &e.Timestamp,
+		Timestamp:                       &deltaTimestamp,
+		TimestampClockId:                &clockId,
 		Data:                            e.Emit(t.interning),
 		OptionalTrustedPacketSequenceId: &pp.TracePacket_TrustedPacketSequenceId{TPSID},
 	}
@@ -356,6 +392,7 @@ func (t *Trace) NewValue(track Counter, ts uint64, val int64) {
 
 func (t *Trace) Reset() {
 	t.pt = pp.Trace{}
+	t.lastTimestamp = 0
 }
 
 // Marshal calls proto.Marshal on the protobuf trace

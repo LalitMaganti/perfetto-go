@@ -14,9 +14,9 @@ func TestAddProcess(t *testing.T) {
 	trace.AddProcess(1, "process #6")
 	tr := RoundTrip(t, trace)
 
-	AssertEq("trace length", t, len(tr.Packet), 1)
-	AssertEq("Name", t, ProcessName(tr.Packet[0]), "process #6")
-	AssertEq("Pid", t, ProcessPid(tr.Packet[0]), 1)
+	AssertEq("trace length", t, len(tr.Packet), 2) // ClockSnapshot + Process
+	AssertEq("Name", t, ProcessName(tr.Packet[1]), "process #6")
+	AssertEq("Pid", t, ProcessPid(tr.Packet[1]), 1)
 }
 
 func TestAddThread(t *testing.T) {
@@ -28,8 +28,8 @@ func TestAddThread(t *testing.T) {
 	AssertEq("len(Threads)", t, len(trace.Threads), 2)
 
 	tr := RoundTrip(t, trace)
-	AssertEq("trace length", t, len(tr.Packet), 3)
-	t1, t2 := tr.Packet[1], tr.Packet[2]
+	AssertEq("trace length", t, len(tr.Packet), 4) // ClockSnapshot + Process + 2 Threads
+	t1, t2 := tr.Packet[2], tr.Packet[3]
 	AssertEq("Thread #1 Name", t, ThreadName(t1), "thread #1")
 	AssertEq("Thread #1 Tid", t, ThreadTid(t1), 2)
 	AssertEq("Thread #1 Pid", t, ThreadPid(t1), 1)
@@ -47,9 +47,9 @@ func TestAddManyThreads(t *testing.T) {
 	AssertEq("len(Threads)", t, len(trace.Threads), 100)
 
 	tr := RoundTrip(t, trace)
-	AssertEq("trace length", t, len(tr.Packet), 101)
+	AssertEq("trace length", t, len(tr.Packet), 102) // ClockSnapshot + Process + 100 Threads
 	for i := range int32(100) {
-		tr := tr.Packet[i+1]
+		tr := tr.Packet[i+2] // Skip ClockSnapshot and Process
 		AssertEq("Thread Name", t, ThreadName(tr), fmt.Sprintf("Thread #%v", i))
 		AssertEq("Thread Tid", t, ThreadTid(tr), i)
 		AssertEq("Thread Pid", t, ThreadPid(tr), 1)
@@ -64,9 +64,9 @@ func TestInstantEvent(t *testing.T) {
 	trace.InstantEvent(thr, 500, "Event #1")
 
 	tr := RoundTrip(t, trace)
-	AssertEq("trace length", t, len(tr.Packet), 3)
-	p := tr.Packet[2]
-	AssertEq("Timestamp", t, EventTimestamp(p), 500)
+	AssertEq("trace length", t, len(tr.Packet), 4) // ClockSnapshot + Process + Thread + Event
+	p := tr.Packet[3]
+	AssertEq("Timestamp", t, EventTimestamp(p), 500) // First event, delta is 500-0=500
 	AssertEq("Name", t, EventName(p), "")
 	AssertNeq("Name", t, EventNameIid(p), 0)
 	AssertEq("Type", t, EventType(p), "TYPE_INSTANT")
@@ -86,16 +86,16 @@ func TestSliceEvent(t *testing.T) {
 	trace.EndSlice(thr, 1500)
 
 	tr := RoundTrip(t, trace)
-	AssertEq("trace length", t, len(tr.Packet), 4)
-	p1, p2 := tr.Packet[2], tr.Packet[3]
+	AssertEq("trace length", t, len(tr.Packet), 5) // ClockSnapshot + Process + Thread + 2 Events
+	p1, p2 := tr.Packet[3], tr.Packet[4]
 
-	AssertEq("start Timestamp", t, EventTimestamp(p1), 1000)
+	AssertEq("start Timestamp", t, EventTimestamp(p1), 1000) // Delta: 1000-0=1000
 	AssertEq("start Name", t, EventName(p1), "Slice #1")
 	AssertEq("start Name Iid", t, EventNameIid(p1), 0)
 	AssertEq("start Type", t, EventType(p1), "TYPE_SLICE_BEGIN")
 	AssertEq("start Track UUID", t, EventTrackUuid(p1), thr.Uuid)
 
-	AssertEq("end Timestamp", t, EventTimestamp(p2), 1500)
+	AssertEq("end Timestamp", t, EventTimestamp(p2), 500) // Delta: 1500-1000=500
 	AssertEq("end Name", t, EventName(p2), "")
 	AssertEq("start Name Iid", t, EventNameIid(p2), 0)
 	AssertEq("end Type", t, EventType(p2), "TYPE_SLICE_END")
@@ -112,14 +112,18 @@ func TestCounter(t *testing.T) {
 	}
 
 	tr := RoundTrip(t, trace)
-	AssertEq("trace length", t, len(tr.Packet), 2+10)
-	cpuPacket := tr.Packet[1]
+	AssertEq("trace length", t, len(tr.Packet), 13) // ClockSnapshot + Process + Counter + 10 Events
+	cpuPacket := tr.Packet[2]
 	AssertEq("Counter Track name", t, CounterTrackName(cpuPacket), "cpu load")
 
-	packets := tr.Packet[2:]
+	packets := tr.Packet[3:]
 	for i := range uint64(10) {
 		p := packets[i]
-		AssertEq("Timestamp", t, EventTimestamp(p), 100*i)
+		expectedDelta := uint64(100) // Each event is 100ns apart (delta encoding)
+		if i == 0 {
+			expectedDelta = 0 // First event: 0-0=0
+		}
+		AssertEq("Timestamp", t, EventTimestamp(p), expectedDelta)
 		AssertEq("Name", t, EventName(p), "")
 		AssertEq("Type", t, EventType(p), "TYPE_COUNTER")
 		AssertEq("Value", t, EventType(p), "TYPE_COUNTER")
@@ -144,25 +148,29 @@ func TestManyEvents(t *testing.T) {
 	}
 
 	tr := RoundTrip(t, trace)
-	AssertEq("trace length", t, len(tr.Packet), 3+2*100)
+	AssertEq("trace length", t, len(tr.Packet), 4+2*100) // ClockSnapshot + Process + 2 Threads + 200 Events
 
-	packets := tr.Packet[3:]
+	packets := tr.Packet[4:] // Skip ClockSnapshot, Process, and 2 Threads
 	for i := range uint64(200) {
 		p := packets[i]
-		ts, typ, uuid := func() (uint64, string, uint64) {
-			j := i / 2
+		// Compute delta timestamp: first event is 0-0=0, rest are 50ns apart
+		expectedDelta := uint64(50)
+		if i == 0 {
+			expectedDelta = 0
+		}
+		typ, uuid := func() (string, uint64) {
 			switch i % 4 {
 			case 0:
-				return j * 100, "TYPE_SLICE_BEGIN", thr1.Uuid
+				return "TYPE_SLICE_BEGIN", thr1.Uuid
 			case 1:
-				return j*100 + 50, "TYPE_SLICE_END", thr1.Uuid
+				return "TYPE_SLICE_END", thr1.Uuid
 			case 2:
-				return j * 100, "TYPE_SLICE_BEGIN", thr2.Uuid
+				return "TYPE_SLICE_BEGIN", thr2.Uuid
 			default:
-				return j*100 + 50, "TYPE_SLICE_END", thr2.Uuid
+				return "TYPE_SLICE_END", thr2.Uuid
 			}
 		}()
-		AssertEq("Timestamp", t, EventTimestamp(p), ts)
+		AssertEq("Timestamp", t, EventTimestamp(p), expectedDelta)
 		AssertEq("Name", t, EventName(p), "") // names are interned
 		if typ == "TYPE_SLICE_BEGIN" {
 			if uuid == thr1.Uuid {
@@ -189,8 +197,8 @@ func TestAnnotations(t *testing.T) {
 	trace.EndSlice(t1, 150)
 
 	tr := RoundTrip(t, trace)
-	AssertEq("trace length", t, len(tr.Packet), 4)
-	if got := EventAnnotations(tr.Packet[2]); !slices.Equal(ann, got) {
+	AssertEq("trace length", t, len(tr.Packet), 5) // ClockSnapshot + Process + Thread + 2 Events
+	if got := EventAnnotations(tr.Packet[3]); !slices.Equal(ann, got) {
 		t.Errorf("For %s\ngot %v\nexp %v", "Annotations", got, ann)
 	}
 }
@@ -205,11 +213,11 @@ func TestFlows(t *testing.T) {
 	trace.EndSliceWithFlow(t1, 150, flows)
 
 	tr := RoundTrip(t, trace)
-	AssertEq("trace length", t, len(tr.Packet), 4)
-	if got := EventFlows(tr.Packet[2]); !slices.Equal(got, flows) {
+	AssertEq("trace length", t, len(tr.Packet), 5) // ClockSnapshot + Process + Thread + 2 Events
+	if got := EventFlows(tr.Packet[3]); !slices.Equal(got, flows) {
 		t.Errorf("For %s\ngot %v\nexp %v", "Flows", got, flows)
 	}
-	if got := EventFlows(tr.Packet[3]); !slices.Equal(got, flows) {
+	if got := EventFlows(tr.Packet[4]); !slices.Equal(got, flows) {
 		t.Errorf("For %s\ngot %v\nexp %v", "Flows", got, flows)
 	}
 }
