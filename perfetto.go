@@ -8,8 +8,8 @@ import (
 	pp "github.com/ALTree/perfetto/internal/proto"
 )
 
-// Common Trusted Packet Sequence ID
-const TPSID = 99
+// Common Trusted Packet Sequence ID (use small value for efficient varint encoding)
+const TPSID = 1
 
 // A Track is anything with a Name and a Uuid
 type Track interface {
